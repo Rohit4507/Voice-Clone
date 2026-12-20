@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useSyncExternalStore } from "react";
 import {
   AudioLines,
   Library,
@@ -20,7 +20,17 @@ import {
 } from "lucide-react";
 
 import {
+  LANGUAGES,
+  ZONOS3_APPROX_MB,
+  type EngineId,
+  type LanguageId,
+  formatLanguageLabel,
+  getLanguage,
+  resolveDefaultEngine,
+} from "./languages";
+import {
   type Voice,
+  type SpeakResult,
   library as readLibrary,
   persist,
   decode,
@@ -28,7 +38,9 @@ import {
   speak,
   clear,
   remove,
+  detectWebGpu,
 } from "./local";
+
 function Waves() {
   return (
     <svg
@@ -60,6 +72,7 @@ function Waves() {
     </svg>
   );
 }
+
 function Tips() {
   return (
     <aside>
@@ -86,24 +99,33 @@ function Tips() {
     </aside>
   );
 }
+
 function Player({
   audio,
   download = false,
+  filename = "preview.wav",
 }: {
   audio: Blob;
   download?: boolean;
+  filename?: string;
 }) {
   const [src, set] = useState("");
   useEffect(() => {
+    let active = true;
     const u = URL.createObjectURL(audio);
-    set(u);
-    return () => URL.revokeObjectURL(u);
+    Promise.resolve().then(() => {
+      if (active) set(u);
+    });
+    return () => {
+      active = false;
+      URL.revokeObjectURL(u);
+    };
   }, [audio]);
   return (
     <>
-      <audio controls src={src} />
-      {download && (
-        <a download="preview.wav" href={src}>
+      {src && <audio controls src={src} />}
+      {download && src && (
+        <a download={filename} href={src}>
           <Download />
           Download WAV
         </a>
@@ -111,6 +133,7 @@ function Player({
     </>
   );
 }
+
 export default function Home() {
   const [library, setLibrary] = useState(false),
     [modal, open] = useState(""),
@@ -121,15 +144,28 @@ export default function Home() {
     [temporary, temp] = useState(false),
     [voices, list] = useState<Voice[]>([]),
     [selected, select] = useState<Voice>(),
-    [result, setResult] = useState<Blob>();
+    [result, setResult] = useState<SpeakResult>();
+  const hasWebGpu = useSyncExternalStore(
+    () => () => {},
+    detectWebGpu,
+    () => false,
+  );
   const [file, setFile] = useState<File>(),
     [recording, record] = useState(false),
     [seconds, tick] = useState(0),
     [name, setName] = useState(""),
     [desc, describe] = useState(""),
+    [voiceLang, setVoiceLang] = useState<LanguageId>("en"),
     [consent, agree] = useState(false);
+
+  const [previewLang, setPreviewLang] = useState<LanguageId>("en"),
+    [previewEngine, setPreviewEngine] = useState<EngineId>("pocket"),
+    [previewText, setPreviewText] = useState(LANGUAGES[0].sampleText),
+    [previewEdited, setPreviewEdited] = useState(false);
+
   const input = useRef<HTMLInputElement>(null),
     rec = useRef<MediaRecorder | null>(null);
+
   useEffect(() => {
     readLibrary()
       .then(list)
@@ -138,18 +174,41 @@ export default function Home() {
       rec.current?.stream.getTracks().forEach((t) => t.stop());
     };
   }, []);
+
   useEffect(() => {
     if (!recording) return;
     const timer = setInterval(() => tick((s) => s + 1), 1000);
     return () => clearInterval(timer);
   }, [recording]);
+
   useEffect(() => {
     if (seconds >= 10 && rec.current?.state === "recording") rec.current.stop();
   }, [seconds]);
+
+  function initPreviewFor(voice?: Voice) {
+    const langId: LanguageId = voice?.language || "en";
+    const meta = getLanguage(langId);
+    setPreviewLang(langId);
+    setPreviewEngine(resolveDefaultEngine(langId, hasWebGpu));
+    setPreviewText(meta.sampleText);
+    setPreviewEdited(false);
+    setResult(undefined);
+  }
+
+  function handlePreviewLangChange(nextLang: LanguageId) {
+    const meta = getLanguage(nextLang);
+    setPreviewLang(nextLang);
+    setPreviewEngine(resolveDefaultEngine(nextLang, hasWebGpu));
+    if (!previewEdited) setPreviewText(meta.sampleText);
+    setResult(undefined);
+    err("");
+  }
+
   function show(s = "") {
     err("");
     open(s);
   }
+
   function accept(f?: File) {
     err("");
     if (!f) return;
@@ -161,6 +220,7 @@ export default function Home() {
       return err("Choose a non-empty MP3, WAV or M4A file up to 25 MB.");
     setFile(f);
   }
+
   async function capture() {
     if (recording) {
       if (rec.current?.state === "recording") rec.current.stop();
@@ -204,6 +264,7 @@ export default function Home() {
       wait(false);
     }
   }
+
   async function send(form: FormData, preview = false) {
     wait(true);
     err("");
@@ -211,16 +272,19 @@ export default function Home() {
     try {
       if (preview) {
         setResult(undefined);
-        setResult(
-          await speak(selected!, String(form.get("text") || ""), progress),
-        );
+        const generated = await speak(selected!, previewText, progress, {
+          language: previewLang,
+          engine: previewEngine,
+        });
+        setResult(generated);
         return;
       }
-      const voice = {
+      const voice: Voice = {
         id: crypto.randomUUID(),
         created: Date.now(),
         name: name.trim(),
         description: desc,
+        language: voiceLang,
         pcm: await decode(form.get("file") as File),
       };
       await prepare(voice, progress);
@@ -231,7 +295,7 @@ export default function Home() {
       }
       list([voice, ...voices]);
       select(voice);
-      setResult(undefined);
+      initPreviewFor(voice);
       setFile(undefined);
       setName("");
       describe("");
@@ -245,11 +309,20 @@ export default function Home() {
       wait(false);
     }
   }
+
   function navigate(v: boolean) {
     setLibrary(v);
     show();
   }
+
+  const cloneLangMeta = getLanguage(voiceLang);
+  const activePreviewLang = getLanguage(previewLang);
+  const effectiveEngine: EngineId = activePreviewLang.pocket
+    ? previewEngine
+    : "zonos3";
+  const zonosBlocked = effectiveEngine === "zonos3" && !hasWebGpu;
   const message = error && <div role="alert">{error}</div>;
+
   return (
     <>
       <header>
@@ -313,7 +386,7 @@ export default function Home() {
             <p>
               {temporary
                 ? "Browser storage unavailable. New voices are temporary."
-                : "Voices saved locally in this browser."}
+                : "Voices saved locally in this browser. Preview any voice in all 11 supported languages."}
             </p>
             <section>
               {!voices.length ? (
@@ -323,33 +396,42 @@ export default function Home() {
                   <p>Clone a voice to hear it here.</p>
                 </div>
               ) : (
-                voices.map((v) => (
-                  <div className="row voice" key={v.id}>
-                    <div>
-                      <strong>{v.name}</strong>
-                      <p>{v.description || "Local voice · English"}</p>
+                voices.map((v) => {
+                  const meta = getLanguage(v.language);
+                  return (
+                    <div className="row voice" key={v.id}>
+                      <div>
+                        <strong>
+                          {v.name}
+                          <span className="lang-badge">{meta.name}</span>
+                        </strong>
+                        <p>
+                          {v.description ||
+                            `Local voice · ${formatLanguageLabel(v.language)}`}
+                        </p>
+                      </div>
+                      <button
+                        className="secondary"
+                        onClick={() => {
+                          select(v);
+                          initPreviewFor(v);
+                          show("Preview voice");
+                        }}
+                      >
+                        Preview
+                      </button>
+                      <button
+                        aria-label="Remove from browser"
+                        onClick={() => {
+                          select(v);
+                          show("Remove voice?");
+                        }}
+                      >
+                        <Trash2 />
+                      </button>
                     </div>
-                    <button
-                      className="secondary"
-                      onClick={() => {
-                        select(v);
-                        setResult(undefined);
-                        show("Preview voice");
-                      }}
-                    >
-                      Preview
-                    </button>
-                    <button
-                      aria-label="Remove from browser"
-                      onClick={() => {
-                        select(v);
-                        show("Remove voice?");
-                      }}
-                    >
-                      <Trash2 />
-                    </button>
-                  </div>
-                ))
+                  );
+                })
               )}
             </section>
           </>
@@ -357,8 +439,8 @@ export default function Home() {
           <>
             <h1>Voice cloning</h1>
             <p>
-              Clone your voice for free with a short audio sample. No API key
-              required.
+              Clone your voice for free in 11 languages with a short audio
+              sample. No API key required.
             </p>
             <form
               className="workspace"
@@ -375,6 +457,7 @@ export default function Home() {
                 f.set("file", file);
                 f.set("name", name);
                 f.set("description", desc);
+                f.set("language", voiceLang);
                 f.set("consent", "yes");
                 send(f);
               }}
@@ -484,6 +567,25 @@ export default function Home() {
                   />
                 </label>
                 <label>
+                  Primary language
+                  <select
+                    value={voiceLang}
+                    onChange={(e) => setVoiceLang(e.target.value as LanguageId)}
+                  >
+                    {LANGUAGES.map((lang) => (
+                      <option key={lang.id} value={lang.id}>
+                        {formatLanguageLabel(lang.id)}
+                        {lang.pocket ? "" : " · WebGPU"}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <span className="field-hint">
+                  {cloneLangMeta.pocket
+                    ? `Uses Pocket TTS (~${cloneLangMeta.pocket.approxMb} MB) or ZONOS3-Mini WebGPU. You can preview in any of the 11 languages later.`
+                    : `Saved immediately. Generating ${cloneLangMeta.name} speech loads ZONOS3-Mini (~${ZONOS3_APPROX_MB} MB shared, WebGPU) on first preview.`}
+                </span>
+                <label>
                   Description <span>(optional)</span>
                   <textarea
                     placeholder="Describe the tone, accent, or style..."
@@ -519,8 +621,8 @@ export default function Home() {
             </form>
             <Tips />
             <p style={{ fontSize: 13, textAlign: "center", marginTop: 20 }}>
-              On-device English model · ~170 MB initial download · Audio stays
-              in your browser
+              11 speech languages · On-device Pocket TTS (~145–170 MB) &amp;
+              ZONOS3-Mini WebGPU (~970 MB shared) · Audio stays in your browser
             </p>
           </>
         )}
@@ -543,9 +645,20 @@ export default function Home() {
           </div>
           {modal === "Settings" ? (
             <>
+              <span className={`engine-pill ${hasWebGpu ? "ok" : "off"}`}>
+                {hasWebGpu
+                  ? "WebGPU available · All 11 languages supported"
+                  : "WebGPU unavailable · 8 Pocket TTS languages supported"}
+              </span>
               <p>
-                Voice cloning runs on your device. Pocket TTS downloads about
-                170 MB on first use and caches model files where supported.
+                Voice cloning runs entirely on your device. Pocket TTS ONNX
+                bundles download about 145–170 MB each on first use (Hindi,
+                Tamil, Telugu, and Malayalam share one ~146 MB bundle).
+              </p>
+              <p>
+                ZONOS3-Mini (WebGPU) downloads about {ZONOS3_APPROX_MB} MB once
+                and shares it across all 11 languages, including Bengali, Odia,
+                Vietnamese, and higher-quality Malayalam.
               </p>
               <p>
                 {temporary
@@ -567,43 +680,75 @@ export default function Home() {
               </button>
             </>
           ) : modal === "Cache cleared" ? (
-            <p>Model cache cleared. Your voices are unchanged.</p>
+            <p>
+              Pocket TTS and ZONOS3-Mini caches cleared. Your saved voices are
+              unchanged.
+            </p>
           ) : modal === "Help" ? (
             <>
               <p>
                 Upload or record 5–10 seconds of clear speech from one person.
-                Avoid music, echo and background noise.
+                Avoid music, echo and background noise. Your audio stays in this
+                browser.
               </p>
               <p>
-                Name the voice and confirm permission. The first 10 seconds are
-                used. Your audio stays on this device. The first run downloads
-                about 170 MB.
+                In My voices, pick any of the 11 speech languages to preview and
+                download a WAV. The interface stays in English while speech
+                output adapts to your chosen language.
               </p>
-              <p>
-                In My voices, enter English text to generate a WAV. Results
-                depend on your sample and device.
-              </p>
-              <a
-                href="https://huggingface.co/vlapky/pocket-tts-onnx"
-                target="_blank"
-                rel="noreferrer"
-              >
-                Kyutai Pocket TTS · ONNX by vlapky
-              </a>
-              <a
-                href="https://creativecommons.org/licenses/by/4.0/"
-                target="_blank"
-                rel="noreferrer"
-              >
-                Model license · CC BY 4.0
-              </a>
-              {typeof window !== "undefined" &&
-                !("voxoraStreamlit" in window) && (
-                  <a href="/voxora-streamlit.zip" download>
-                    <Download />
-                    Download Streamlit app
-                  </a>
-                )}
+              <div className="lang-list">
+                <strong>Pocket TTS (WASM, 24 kHz):</strong> English, Hindi,
+                Tamil, Telugu, Malayalam (experimental), Japanese, Spanish,
+                French.
+                <br />
+                <strong>ZONOS3-Mini (WebGPU, 44.1 kHz):</strong> All 11
+                languages, adding Bengali, Odia, Vietnamese, and higher-quality
+                Malayalam.
+              </div>
+              <div className="help-links">
+                <a
+                  href="https://huggingface.co/vlapky/pocket-tts-onnx"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Kyutai Pocket TTS · English ONNX by vlapky
+                </a>
+                <a
+                  href="https://huggingface.co/btxev3/pocket-tts-onnx"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Multilingual Pocket TTS · ONNX by btxev3
+                </a>
+                <a
+                  href="https://creativecommons.org/licenses/by/4.0/"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Pocket TTS model license · CC BY 4.0
+                </a>
+                <a
+                  href="https://huggingface.co/Zyphra/ZONOS3-Mini"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Zyphra ZONOS3-Mini · WebGPU (11 languages)
+                </a>
+                <a
+                  href="https://www.apache.org/licenses/LICENSE-2.0"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  ZONOS3-Mini model license · Apache 2.0
+                </a>
+                {typeof window !== "undefined" &&
+                  !("voxoraStreamlit" in window) && (
+                    <a href="/voxora-streamlit.zip" download>
+                      <Download />
+                      Download Streamlit app
+                    </a>
+                  )}
+              </div>
               <button className="primary" onClick={() => show("Settings")}>
                 <Settings />
                 Storage settings
@@ -640,28 +785,167 @@ export default function Home() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                const f = new FormData(e.currentTarget);
-                f.set("id", selected!.id);
-                send(f, true);
+                send(new FormData(e.currentTarget), true);
               }}
             >
               <p>
-                {selected?.name} {temporary ? " · Session only" : ""}
+                {selected?.name}
+                {temporary ? " · Session only" : ""}
               </p>
               <label>
-                Preview text (English)
+                Speech language
+                <select
+                  disabled={busy}
+                  value={previewLang}
+                  onChange={(e) =>
+                    handlePreviewLangChange(e.target.value as LanguageId)
+                  }
+                >
+                  {LANGUAGES.map((lang) => (
+                    <option key={lang.id} value={lang.id}>
+                      {formatLanguageLabel(lang.id)}
+                      {lang.pocket ? "" : " · WebGPU only"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {activePreviewLang.pocket ? (
+                <label>
+                  Engine
+                  <select
+                    disabled={busy}
+                    value={effectiveEngine}
+                    onChange={(e) => {
+                      setPreviewEngine(e.target.value as EngineId);
+                      setResult(undefined);
+                      err("");
+                    }}
+                  >
+                    <option value="pocket">
+                      Pocket TTS · WASM · ~{activePreviewLang.pocket.approxMb}{" "}
+                      MB · 24 kHz
+                    </option>
+                    <option value="zonos3">
+                      ZONOS3-Mini · WebGPU · ~{ZONOS3_APPROX_MB} MB shared ·
+                      44.1 kHz
+                    </option>
+                  </select>
+                </label>
+              ) : (
+                <div className="engine-card">
+                  <strong>
+                    ZONOS3-Mini · WebGPU · ~{ZONOS3_APPROX_MB} MB shared · 44.1
+                    kHz
+                  </strong>
+                  <br />
+                  Downloaded once and shared across all 11 languages.
+                </div>
+              )}
+
+              {effectiveEngine === "pocket" &&
+                activePreviewLang.pocket?.qualityNote && (
+                  <div className="engine-note warn">
+                    <span>{activePreviewLang.pocket.qualityNote}</span>
+                    {hasWebGpu && (
+                      <button
+                        type="button"
+                        className="text-link"
+                        onClick={() => {
+                          setPreviewEngine("zonos3");
+                          setResult(undefined);
+                        }}
+                      >
+                        Switch
+                      </button>
+                    )}
+                  </div>
+                )}
+
+              {effectiveEngine === "pocket" &&
+                activePreviewLang.pocket?.sharedGroup && (
+                  <div className="engine-note info">
+                    <span>{activePreviewLang.pocket.sharedGroup}</span>
+                  </div>
+                )}
+
+              {zonosBlocked && (
+                <div className="engine-note warn">
+                  <span>
+                    WebGPU is unavailable in this browser.{" "}
+                    {activePreviewLang.pocket
+                      ? "Switch to Pocket TTS to run on CPU/WASM, or open Voxora in Chrome, Edge, or Safari 26+."
+                      : `${activePreviewLang.name} requires a WebGPU-capable browser (Chrome, Edge, or Safari 26+).`}
+                  </span>
+                  {activePreviewLang.pocket && (
+                    <button
+                      type="button"
+                      className="text-link"
+                      onClick={() => {
+                        setPreviewEngine("pocket");
+                        setResult(undefined);
+                      }}
+                    >
+                      Use Pocket
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <label>
+                <span className="label-row">
+                  <span>Preview text ({activePreviewLang.name})</span>
+                  {previewText !== activePreviewLang.sampleText && (
+                    <button
+                      type="button"
+                      className="text-link"
+                      disabled={busy}
+                      onClick={() => {
+                        setPreviewText(activePreviewLang.sampleText);
+                        setPreviewEdited(false);
+                      }}
+                    >
+                      Use sample phrase
+                    </button>
+                  )}
+                </span>
                 <textarea
                   name="text"
+                  lang={activePreviewLang.htmlLang}
                   required
                   maxLength={500}
-                  defaultValue="Hello! This is how my cloned voice sounds."
+                  disabled={busy}
+                  placeholder={activePreviewLang.placeholder}
+                  value={previewText}
+                  onChange={(e) => {
+                    setPreviewText(e.target.value);
+                    setPreviewEdited(true);
+                  }}
                 />
               </label>
-              <button disabled={busy} className="primary">
-                <AudioLines />
+              <button disabled={busy || zonosBlocked} className="primary">
+                {busy ? (
+                  <LoaderCircle className="spin" />
+                ) : (
+                  <AudioLines />
+                )}
                 {busy ? status || "Generating…" : "Generate preview"}
               </button>
-              {result && <Player audio={result} download />}
+              {result && (
+                <>
+                  <Player
+                    audio={result.blob}
+                    download
+                    filename={`preview-${result.language}.wav`}
+                  />
+                  <span className="preview-meta">
+                    {getLanguage(result.language).name} ·{" "}
+                    {(result.sampleRate / 1000).toFixed(1).replace(/\.0$/, "")}{" "}
+                    kHz WAV ·{" "}
+                    {result.engine === "zonos3" ? "ZONOS3-Mini" : "Pocket TTS"}
+                  </span>
+                </>
+              )}
             </form>
           )}
           {message}
